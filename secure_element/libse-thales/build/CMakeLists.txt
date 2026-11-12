@@ -12,14 +12,14 @@ option(ENABLE_GCOV "Enable GCC coverage support" OFF)
 
 
 if(LEGACY)
-    project(libse-thales VERSION 1.9.0 LANGUAGES C CXX)
+    project(libse-thales VERSION 1.9.1 LANGUAGES C CXX)
     configure_file(
         "${CMAKE_SOURCE_DIR}/libse-thales_version.h.in"
         "${CMAKE_SOURCE_DIR}/../legacy/se-thales/libse-thales_version.h"
         @ONLY
     )
 else()
-    project(libse-thales VERSION 2.1.0 LANGUAGES C CXX)
+    project(libse-thales VERSION 2.1.1 LANGUAGES C CXX)
     configure_file(
         "${CMAKE_SOURCE_DIR}/libse-thales_version.h.in"
         "${CMAKE_SOURCE_DIR}/../gp/se-thales/libse-thales_version.h"
