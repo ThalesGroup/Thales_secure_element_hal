@@ -30,7 +30,7 @@
 
 #ifdef ENABLE_LOGGING
 
-# define BUFSIZE 1024
+#define BUFSIZE 1024
 
 static const char *levels[] = {
     "ERROR:", "WARNING:", "NOTICE:", "INFO:", "DEBUG:", "????:"

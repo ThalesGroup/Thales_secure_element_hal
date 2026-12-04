@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.10)
 project(libse_thales)
 
 # Configuration options
+option(I3C "Use I3C communication (SPI by default)" OFF)
 option(LEGACY "Use legacy middleware(gp by default)" OFF)
 option(MULTI_THREADING "Use mutex for multi-client (set by default)" ON)
 option(IRQ_MODE "Enable interruption IRQ mode" OFF)
@@ -38,15 +39,27 @@ if(LEGACY)
         ${CMAKE_SOURCE_DIR}/../legacy/src/driver/spi/spi.c
     )
 else()
-    set(LIBSE_THALES_SOURCES
-        ${CMAKE_SOURCE_DIR}/../gp/src/api/libse-thales.c
-        ${CMAKE_SOURCE_DIR}/../gp/src/core/checksum.c
-        ${CMAKE_SOURCE_DIR}/../gp/src/core/gpio_core.c
-        ${CMAKE_SOURCE_DIR}/../gp/src/core/iso7816_t1.c
-        ${CMAKE_SOURCE_DIR}/../gp/src/core/log.c
-        ${CMAKE_SOURCE_DIR}/../gp/src/driver/spi/spi.c
-        ${CMAKE_SOURCE_DIR}/../gp/src/driver/spi/transport.c
-    )
+    if(I3C)
+        set(LIBSE_THALES_SOURCES
+            ${CMAKE_SOURCE_DIR}/../gp/src/api/libse-thales.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/checksum.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/gpio_core.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/iso7816_t1.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/log.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/driver/spi/spi.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/driver/spi/transport.c
+        )
+    else()
+        set(LIBSE_THALES_SOURCES
+            ${CMAKE_SOURCE_DIR}/../gp/src/api/libse-thales.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/checksum.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/gpio_core.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/iso7816_t1.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/core/log.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/driver/spi/spi.c
+            ${CMAKE_SOURCE_DIR}/../gp/src/driver/spi/transport.c
+        )
+    endif()
 endif()
 
 # Create shared library
@@ -74,6 +87,7 @@ if(LEGACY)
             ${CMAKE_SOURCE_DIR}/../legacy/include/core
             ${CMAKE_SOURCE_DIR}/../legacy/include/driver
             ${CMAKE_SOURCE_DIR}/../legacy/include/driver/spi
+            ${CMAKE_SOURCE_DIR}/../legacy/include/driver/i3c
             ${CMAKE_SOURCE_DIR}/../legacy/include/linux
             ${CMAKE_SOURCE_DIR}/../legacy
             ${CMAKE_BINARY_DIR}
@@ -88,6 +102,7 @@ else()
             ${CMAKE_SOURCE_DIR}/../gp/include/core
             ${CMAKE_SOURCE_DIR}/../gp/include/driver
             ${CMAKE_SOURCE_DIR}/../gp/include/driver/spi
+            ${CMAKE_SOURCE_DIR}/../gp/include/driver/i3c
             ${CMAKE_SOURCE_DIR}/../gp/include/linux
             ${CMAKE_SOURCE_DIR}/../gp
             ${CMAKE_BINARY_DIR}
@@ -156,6 +171,7 @@ message(STATUS "logging:                ${ENABLE_LOGGING}")
 message(STATUS "legacy:                 ${LEGACY}")
 message(STATUS "multi-client:           ${MULTI_THREADING}")
 message(STATUS "debug:                  ${ENABLE_DEBUG}")
+message(STATUS "i3c:                    ${I3C}")
 message(STATUS "irq:                    ${IRQ_MODE}")
 message(STATUS "gcov coverage:          ${ENABLE_GCOV}")
 message(STATUS "se device node:         ${DEVNODE}")

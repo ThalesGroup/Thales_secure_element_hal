@@ -30,8 +30,6 @@ extern "C" {
 #endif
 #define MUTEX_LOCK_TIMEOUT 5 //timeout for mutex locking
 
-#undef LOG_TAG
-#define LOG_TAG "THALES_GP_HAL"
 
 #define LIBSE_THALES_MAJOR_VERSION 2
 #define LIBSE_THALES_MINOR_VERSION 1

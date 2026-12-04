@@ -10,9 +10,13 @@ cc_library_shared {
         "gp/src/driver/spi/spi.c",
         "gp/src/driver/spi/transport.c",
     ],
- 
-    local_include_dirs: [
+
+    // Public API headers exported to consumers (no copy needed in dependent modules)
+    export_include_dirs: [
         "gp/se-thales",
+    ],
+
+    local_include_dirs: [
         "gp/include/core",
         "gp/include/linux",
         "gp/include/driver",
@@ -52,9 +56,13 @@ cc_library_shared {
         "legacy/src/driver/spi/spi.c",
         "legacy/src/driver/spi/transport.c",
     ],
- 
-    local_include_dirs: [
+
+    // Public API headers exported to consumers (no copy needed in dependent modules)
+    export_include_dirs: [
         "legacy/se-thales",
+    ],
+
+    local_include_dirs: [
         "legacy/include/core",
         "legacy/include/linux",
         "legacy/include/driver",

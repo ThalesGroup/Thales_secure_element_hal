@@ -49,14 +49,24 @@ int main() {
     }
   }
 
-  ABinderProcess_setThreadPoolMaxThreadCount(0);
+  if( !ABinderProcess_setThreadPoolMaxThreadCount(0))
+  {
+    ALOGE( "Failed to set Thread Pool Max Thread Count!");
+    return EXIT_FAILURE;
+  }
 
   auto se_service = ndk::SharedRefBase::make<se::SecureElement>("eSE1");
   const std::string name = std::string() + BnSecureElement::descriptor + "/eSE1";
+  ALOGD("Registering Secure Element service ...");
   binder_status_t status = AServiceManager_addService(se_service->asBinder().get(), name.c_str());
-  CHECK_EQ(status, STATUS_OK);
+  if(status != STATUS_OK)
+  {
+    ALOGE( "Failed to register Thales Secure Element service!");
+    return EXIT_FAILURE;
+  }
 
   ABinderProcess_joinThreadPool();
+  ALOGD("Thales Secure Element service is now ready");
   return EXIT_FAILURE;  // should not reach
 
 }

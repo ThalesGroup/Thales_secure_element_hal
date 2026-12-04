@@ -1,7 +1,15 @@
 # SE HAL Documentation
+
+## Logcat Tag
+
+- Using libSE GP
+  - Application tag: `THALES_SE_HAL_GP`
+  - LibSE tag:  `THALES_LIBSE_GP`
+- Using libSE Legacy
+  - Application tag: `THALES_SE_HAL_LEGACY`
+  - LibSE tag:  `THALES_LIBSE_LEGACY`
  
- 
-# Lock Mechanism
+## Lock Mechanism
  
 To allow Secure Element (SE) updates to be performed without interference from other applications, the SE HAL can be placed in a locked state. While locked, only the SE Update Agent is allowed to access the Secure Element.
  
@@ -50,28 +58,42 @@ During the first SE HAL initialization (typically during device boot), if the lo
  
 ---
  
-# Secure Element API
+## Secure Element API
  
 All Secure Element API methods are protected by a `LockGuard` to prevent concurrent access to the Secure Element and ensure thread-safe operation.
  
 ---
  
-# Notification Callback
- 
-The notification callback is registered during the `init()` method under the following conditions:
- 
-- Only the OMAPI client is allowed to register a callback.
-- If a callback is already registered, it is replaced by the new OMAPI callback.
-- State notifications are sent only when the Secure Element state changes.
-- Notifications are dispatched asynchronously on a dedicated thread, to prevent re-entrant calls (in case of callback method calls directly SE HAL).
+## Notification Callback
+
+A notification callback is registered during each `init()` call. Multiple clients
+(OMAPI, KeyMint, Weaver, SE Update Agent, etc.) can register independently.
+
+- State notifications are sent to **all registered clients** only when the Secure Element state actually changes. 
+  For each process, only the most recently registered callback is used.
+- When the SE is already initialized at `init()` time, only the newly registered caller
+  is notified, not all existing callers.
+- Before dispatching, each registered binder is validated. Dead binders are skipped
+  and cleaned up asynchronously.
+- Notifications are dispatched asynchronously on a dedicated thread to prevent
+  re-entrant calls.
 
 ---
- 
-# Client application lifecycle monitoring
 
-- On each `init()` call, the service registers the client via `AIBinder_linkToDeath()`, associating it with a unique `DeathCookie` (callerId, PID, UID).
- - When a client terminates (crash or kill), the Binder triggers this callback. A dedicated thread is spawned to perform cleanup under the API lock, without blocking the Binder thread.
-- if no other entry exists for that PID, then `all logical channels still open by that application are closed automatically`.
- - When SE HAL service is stopped, all remaining open channels are closed and registered callers are released.
+## Client application lifecycle monitoring
+
+On each `init()` call, the service registers the client,
+associating it with a unique identifier (callerId, PID, UID).
+
+When a client terminates (normally, crash or kill):
+- The binder driver triggers a death callback.
+- A dedicated thread is spawned to perform cleanup under the API lock, without
+  blocking the binder thread.
+- If no other entry exists for that PID, all logical channels still open by that
+  application are closed automatically.
+
+When the SE HAL service is stopped:
+- All remaining open channels are closed.
+- All registered callers are released and their binder death links are cleaned up.
 
 

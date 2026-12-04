@@ -26,14 +26,25 @@
 #include <variant>
 #include <list>
 #include <map>
+#include <set>
 
-#include "se-thales/libse-thales.h"
+// Header resolved from export_include_dirs of the linked libse_variant library.
+// No path prefix needed: gp/se-thales/ or legacy/se-thales/ is in the include path
+// depending on which cc_defaults variant is active in Android.bp.
+#include "libse-thales.h"
 
 #define CONFIG_FILE "/vendor/etc/libse-thales-hal.conf"
 
 #define CONFIG_KEY_DEVICE_NODE "DEV_NODE"
 #define CONFIG_KEY_DEBUG "DEBUG_MODE"
 #define CONFIG_KEY_FREQUENCY "FREQUENCY"
+
+#undef LOG_TAG
+#ifdef LEGACY
+#define LOG_TAG "THALES_SE_HAL_LEGACY"
+#else
+#define LOG_TAG "THALES_SE_HAL_GP"
+#endif // LOG_TAG
 
 using aidl::android::hardware::secure_element::BnSecureElement;
 using aidl::android::hardware::secure_element::ISecureElementCallback;
@@ -52,16 +63,20 @@ using DeathRecipientPtr = std::unique_ptr<AIBinder_DeathRecipient, DeathRecipien
 struct SecureElement;
 
 struct DeathCookie {
-    uint32_t        callerId_; // this value is unique
-    SecureElement*  ptrRefSecureElement_; // never delete it
-    pid_t           pid_;
-    uid_t           uid_;
+    uint32_t                     callerId_; // this value is unique
+    // weak_ptr instead of raw pointer: lock() returns nullptr if SecureElement is destroyed.
+    std::weak_ptr<SecureElement> weakSelf_;
+    pid_t                        pid_;
+    uid_t                        uid_;
 };
 
 struct CallerInfo {
     ndk::SpAIBinder                         binder_;
     std::shared_ptr<ISecureElementCallback> clientCallback_;
-    std::unique_ptr<DeathCookie>            deathCookie_; // If linkToDeath fails => null
+    // Ref #1 of DeathCookie; nullptr if AIBinder_linkToDeath() failed.
+    std::shared_ptr<DeathCookie>            deathCookie_;
+    // Heap shared_ptr (ref #2) passed as cookie to linkToDeath — freed only in onCookieUnlinked().
+    std::shared_ptr<DeathCookie>*           linkCookie_ = nullptr;
 };
 
 struct ChannelInfo
@@ -105,7 +120,6 @@ struct SecureElement : public BnSecureElement {
     std::optional<bool> lockActivated_; // deactivation or activation done when init() method is called for the first time
     std::optional<uid_t> lockUID_; // UID authorized when locked (if empty, only OMAPI, KEYMINT & Weaver are blocked)
 
-    std::shared_ptr<ISecureElementCallback> clientCallback_;
     std::optional<bool> lastSecureElementStatusSend_; // last SE Status send by notify(); if empty, never send
 
     static uint32_t lastIdValue_; // Incremented at each init()
@@ -114,6 +128,8 @@ struct SecureElement : public BnSecureElement {
     // allocated on constructor / free automatically
     DeathRecipientPtr               callerDeathRecipient_; // shared with all application caller;
     static void onCallerDied(void* ptrCookie);
+    // Called by the binder framework when the link is removed (death or DeathRecipient_delete).
+    static void onCookieUnlinked(void* ptrCookie);
     void registerCaller(const std::shared_ptr<ISecureElementCallback>& clientCallback, pid_t callerPid, uid_t callerUid);
     void cleanupCaller(uint32_t callerId, pid_t callerPid, uid_t callerUid);
 
@@ -130,10 +146,11 @@ struct SecureElement : public BnSecureElement {
 #endif // LEGACY
     int openConfigFile(int verbose);
     int parseConfigFile(FILE *f, int verbose);
-    void notify(bool state, const char *message);
+    void notify(const std::shared_ptr<ISecureElementCallback>& callback, bool state, const char *message);
+    void notifyAll(bool state, const char *message);
     int internalCloseChannel(int8_t channelNumber, bool searchAndRemoveEntry);
     std::optional<int> getPropertyValue(const std::string& propertyName);
-    bool isHalLocked();
+    bool isHalLocked(uid_t callerUid);
 
     ScopedAStatus _selectAID(const std::vector<uint8_t>& aid, uint8_t p2, size_t channelNumber, std::vector<uint8_t>& response);
 };

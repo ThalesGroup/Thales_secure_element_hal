@@ -35,7 +35,7 @@
 
 #define NSEC_PER_SEC  1000000000L
 #define NSEC_PER_MSEC 1000000L
-#define POLLING_MS 1
+#define POLLING_MS 2
 
 #define ESE_NAD 0x21
 #define MIN_LEN_CRC 3
@@ -104,7 +104,7 @@ crc_length(struct t1_state *t1)
 int
 block_send(struct t1_state *t1, const void *block, size_t n)
 {
-    if (n < 6 || t1 == NULL || block == NULL)
+    if (n < 4 || t1 == NULL || block == NULL)
         return -EINVAL;
 
     return spi_write(t1->file_descriptor, block, n);
@@ -113,15 +113,15 @@ block_send(struct t1_state *t1, const void *block, size_t n)
 int
 block_recv(struct t1_state *t1, void *block, size_t n)
 {
-    uint8_t  c;
-    int      fd;
-    uint8_t *s, i;
+    uint8_t  c = 0;
+    int      fd = -1;
+    uint8_t *s = NULL, i = 0;
     int      len, max;
     long     bwt;
 
     struct timespec ts, ts_timeout;
 
-    if (n < 6 || t1 == NULL || block == NULL)
+    if (n < 4 || t1 == NULL || block == NULL)
         return -EINVAL;
 
     fd = t1->file_descriptor;
@@ -130,9 +130,6 @@ block_recv(struct t1_state *t1, void *block, size_t n)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     bwt     = t1->bwt * (t1->wtx ? t1->wtx : 1);
     t1->wtx = 1;
-    i = 0;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
 
     ts_timeout = ts_add_ns(ts, bwt * NSEC_PER_MSEC);
 

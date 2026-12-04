@@ -1,27 +1,42 @@
+// GP variant (default): links the GP libse-thales, exports gp/se-thales headers.
+// To switch to legacy, comment this block and uncomment the legacy block below.
+cc_defaults {
+    name: "android.hardware.secure_element.thales.libse_variant",
+    shared_libs: [
+        "android.hardware.secure_element.thales.libse-thales",
+    ],
+    // No -DLEGACY: GP code paths are active
+}
+
+// Legacy variant: links the legacy libse-thales, exports legacy/se-thales headers.
+// To activate: comment the GP block above and uncomment this block.
+//cc_defaults {
+//    name: "android.hardware.secure_element.thales.libse_variant",
+//    shared_libs: [
+//        "android.hardware.secure_element.thales.libse-thales-legacy",
+//    ],
+//    cflags: ["-DLEGACY"],
+//}
+
 cc_binary {
     name: "android.hardware.secure_element-service.thales",
     relative_install_path: "hw",
     init_rc: ["android.hardware.secure_element_thales.rc"],
     vintf_fragments: ["android.hardware.secure_element_thales.xml"],
     vendor: true,
+
+    // Headers come from export_include_dirs of the chosen libse_variant library.
+    // No local_include_dirs needed; no copied headers in this directory.
+    defaults: ["android.hardware.secure_element.thales.libse_variant"],
+
     srcs: [
         "SecureElement.cpp",
         "ThalesService.cpp",
     ],
 
-
-    local_include_dirs: [
-        "se-thales",
-        // Uncomment to use legacy library on libse-thales, and comment "se-thales" line
-//        "se-thales-legacy",        
-    ],
-
     shared_libs: [
         "libbinder_ndk",
         "android.hardware.secure_element-V1-ndk",
-        "android.hardware.secure_element.thales.libse-thales",
-        // Using libse-thales instead of libse-thales only if -DLEGACY cflags is present
-        "android.hardware.secure_element.thales.libse-thales-legacy",        
         "libbase",
         "libcutils",
         "libhardware",
@@ -31,8 +46,6 @@ cc_binary {
 
     cflags: [
         "-DANDROID",
-// Uncomment LEGACY flag to use legacy library on libse-thales 
-//        "-DLEGACY", 
         "-DENABLE_LOGGING=1",
         "-DENABLE_DEBUG=1",
         "-DMULTI_THREADING=0",

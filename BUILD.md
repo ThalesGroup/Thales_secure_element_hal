@@ -24,38 +24,22 @@ make clean_all
 
 #### GP Mode Configuration
 Edit `aidl/Android.bp`:
-```
-srcs: [
-    "SecureElement.cpp",
-    "ThalesService.cpp",
-]
-
-local_include_dirs: [
-    "se-thales",
-]
-
-shared_libs: [
-    "libbinder_ndk",
-    "android.hardware.secure_element-V1-ndk",
-    "android.hardware.secure_element.thales.libse-thales",
-]
+````
+comment `libse_variant` block for libse-thales-legacy
+uncomment `libse_variant` block for libse-thales
 ```
 
 #### Legacy Mode Configuration
 Edit `aidl/Android.bp`:
 ```
-srcs: [
-    "SecureElement-legacy.cpp",
-    "ThalesService.cpp",
-]
+comment `libse_variant` block for libse-thales
+uncomment `libse_variant` block for libse-thales-legacy
+```
 
-local_include_dirs: [
-    "se-thales-legacy",
-]
 
-shared_libs: [
-    "libbinder_ndk",
-    "android.hardware.secure_element-V1-ndk",
-    "android.hardware.secure_element.thales.libse-thales-legacy",
-]
+### Clean all
+
+#### Clean HAL + library
+```bash
+make clean_all
 ```

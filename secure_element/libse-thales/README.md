@@ -23,10 +23,10 @@ Middleware library for communication with Thales Secure Elements using T=1 proto
 
 | Parameter | Value/Description |
 |-----------|-------------------|
-| **LOG_TAG** | `THALES_GP_LIBSE` |
+| **LOG_TAG_LIBSE** | `THALES_LIBSE_GP` |
 | **ESE_NAD** | `0x29` |
 | **IRQ Mode** | GPIO support for interrupt handling - compilation variable `IRQ_MODE` |
-| **Transport** | SPI |
+| **Transport** | SPI, I3C |
 | **IFSD_DEFAULT** | 254 bytes - Default Information Field Size for Device |
 
 
@@ -34,7 +34,7 @@ Middleware library for communication with Thales Secure Elements using T=1 proto
 
 | Parameter | Value/Description |
 |-----------|-------------------|
-| **LOG_TAG** | `THALES_LEGACY_LIBSE` |
+| **LOG_TAG_LIBSE** | `THALES_LIBSE_LEGACY` |
 | **ESE_NAD** | `0x12` |
 | **IRQ Mode** | Not supported |
 | **Transport** | SPI only |

@@ -31,13 +31,11 @@
 #include <chrono>
 #include <thread>
 
-#ifdef LEGACY
-#include "se-thales-legacy/libse-thales.h"
-#endif // LEGACY
 #include "SecureElement.h"
 
 #define VENDOR_LIB_PATH "/vendor/lib64/"
 #define VENDOR_LIB_EXT ".so"
+
 
 namespace se {
 
@@ -131,6 +129,9 @@ SecureElement::SecureElement(const char* ese_name)
     :callerDeathRecipient_(AIBinder_DeathRecipient_new(onCallerDied)) {
     ALOGI("SecureElement:%s -- begin", __func__);
 
+    // Required to avoid Android runtime abort when linkToDeath is called with a non-null cookie.
+    AIBinder_DeathRecipient_setOnUnlinked(callerDeathRecipient_.get(), onCookieUnlinked);
+
     ctx = nullptr;
 
     config_filename = CONFIG_FILE;
@@ -174,7 +175,9 @@ SecureElement::~SecureElement()
 
     ALOGD("SecureElement:%s cleanup caller list...", __func__);
     for (auto it = callers_.begin(); it != callers_.end(); ) {
-        it = callers_.erase(it); // unique_ptr détruit DeathCookie ici
+        // Do not call unlinkToDeath here: linkCookie_ may already be freed by onCookieUnlinked().
+        // Remaining live links are cleaned up by callerDeathRecipient_ implicit destruction.
+        it = callers_.erase(it);
     }
 
     ALOGD("SecureElement:%s terminated", __func__);
@@ -185,28 +188,53 @@ void SecureElement::onCallerDied(void* ptrCookie)
 {
     ALOGD("SecureElement:%s start", __func__);
 
-    const auto* deathCookie = static_cast<const DeathCookie*>(ptrCookie);
-    if( deathCookie != nullptr)
+    const auto* spCookie = static_cast<const std::shared_ptr<DeathCookie>*>(ptrCookie);
+    if (spCookie == nullptr)
     {
-        pid_t callerPid = deathCookie->pid_;
-        uid_t callerUid =  deathCookie->uid_;
-        uint32_t callerId  = deathCookie->callerId_;
-
-        ALOGI("SecureElement:%s caller PID=%d UID=%d (clientId #%u) died", __func__, callerPid, callerUid, callerId);
-
-        SecureElement* ptrRefSecureElement = deathCookie->ptrRefSecureElement_;
-        if( ptrRefSecureElement != nullptr )
-        {
-            std::thread([ptrRefSecureElement, callerId, callerPid, callerUid]() {
-                ALOGD("SecureElement:%s Starting dedicated thread to cleanup resource of dead application (clientId #%u)", __func__, callerId);
-                const SecureElementApiLockGuard lockApi(mutexApi_);
-                ptrRefSecureElement->cleanupCaller(callerId, callerPid, callerUid);
-            }).detach();
-        }
-        else
-            ALOGW("SecureElement:%s do nothing because ptrRefSecureElement is null", __func__);
+        ALOGW("SecureElement:%s ptrCookie is null, nothing to do", __func__);
+        ALOGD("SecureElement:%s terminated", __func__);
+        return;
     }
 
+    // Copy the shared_ptr to keep DeathCookie alive for this function's scope,
+    // even if CallerInfo is concurrently erased by the notifyAll dead-binder path.
+    const std::shared_ptr<DeathCookie> deathCookie = *spCookie;
+    if (deathCookie == nullptr)
+    {
+        ALOGW("SecureElement:%s deathCookie is null, nothing to do", __func__);
+        ALOGD("SecureElement:%s terminated", __func__);
+        return;
+    }
+
+    pid_t    callerPid = deathCookie->pid_;
+    uid_t    callerUid = deathCookie->uid_;
+    uint32_t callerId  = deathCookie->callerId_;
+
+    ALOGI("SecureElement:%s caller PID=%d UID=%d (clientId #%u) died", __func__, callerPid, callerUid, callerId);
+
+    // Capture weak_ptr: lock() returns nullptr after SecureElement is destroyed,
+    // preventing cleanupCaller() from running on a dead object.
+    const std::weak_ptr<SecureElement> weakSelf = deathCookie->weakSelf_;
+
+    std::thread([weakSelf, callerId, callerPid, callerUid]() {
+        ALOGD("SecureElement: Starting dedicated thread to cleanup resource of dead application (clientId #%u)", callerId);
+        const SecureElementApiLockGuard lockApi(mutexApi_);
+        auto self = weakSelf.lock();
+        if (self != nullptr)
+            self->cleanupCaller(callerId, callerPid, callerUid);
+        else
+            ALOGW("SecureElement: cleanup thread: SecureElement already destroyed, skip");
+    }).detach();
+
+    ALOGD("SecureElement:%s terminated", __func__);
+}
+
+// Sole owner responsible for freeing the heap linkCookie_ passed to AIBinder_linkToDeath().
+// Fires after onCallerDied() returns or after AIBinder_DeathRecipient_delete().
+void SecureElement::onCookieUnlinked(void* ptrCookie)
+{
+    ALOGD("SecureElement:%s start", __func__);
+    delete static_cast<std::shared_ptr<DeathCookie>*>(ptrCookie);
     ALOGD("SecureElement:%s terminated", __func__);
 }
 
@@ -219,9 +247,10 @@ void SecureElement::cleanupCaller(uint32_t callerId, pid_t callerPid, uid_t call
     {
         if( it->deathCookie_->callerId_ == callerId)
         {
-            // Remove it
             ALOGI("SecureElement:%s erasing data for callerId #%u (PID:%d, UID:%d)", __func__, callerId, it->deathCookie_->pid_, it->deathCookie_->uid_ );
-            it = callers_.erase(it); // When erased, std::unique_ptr<DeathCookie> is free automatically
+            // Do not call unlinkToDeath: binder is dead so the link was already removed,
+            // and linkCookie_ may have been freed by onCookieUnlinked() already.
+            it = callers_.erase(it);
             break;
         }
         else
@@ -332,20 +361,17 @@ int SecureElement::cipRequest(){
 }
 #endif // LEGACY
 
-bool SecureElement::isHalLocked(){
+bool SecureElement::isHalLocked(uid_t callerUid){
 
     ALOGD("SecureElement:%s checking if application caller shall be blocked...", __func__);
     bool accessLocked = true;
 
-    uid_t uid = AIBinder_getCallingUid();
-    ALOGD("SecureElement:%s caller UID : %d", __func__, uid);
-
     const char* ptrSid = AIBinder_getCallingSid();
     ALOGD("SecureElement:%s caller SID : %s", __func__, ptrSid ? ptrSid : "(null)");
 
-    if(lockUID_.has_value() && uid == lockUID_.value())
+    if(lockUID_.has_value() && callerUid == lockUID_.value())
     {
-        if( uid == AID_ROOT)
+        if( callerUid == AID_ROOT)
             ALOGD("SecureElement:%s Called by SE Update Agent (ROOT)", __func__);
         else
             ALOGD("SecureElement:%s Called by SE Update Agent", __func__);
@@ -500,6 +526,48 @@ send:
 }
 
 
+// Redirect libse-thales internal logs to Android logcat.
+// The string s is prefixed with LOG_ESC ("\001") + level digit (see log.h):
+//   0=ERR, 1=WARN, 2=NOTICE, 3=INFO, 4=DEBUG
+static void libseThalesLogCallback(struct thalesEse_ctx* /*ctx*/, const char* s)
+{
+    if (s == nullptr || s[0] == '\0') return;
+
+    int level = 3; // default: INFO
+    if (s[0] == '\001') {
+        if (s[1] == '\0') return;           // lone ESC byte, nothing to log
+        if (s[1] >= '0' && s[1] <= '4')
+            level = s[1] - '0';
+        s += 2;                             // skip "\001X" prefix
+        if (s[0] == '\0') return;           // empty message after prefix
+    }
+
+    // Clamp oversized messages
+    const size_t MAX_MSG_LEN = 512;
+    const size_t len = strnlen(s, MAX_MSG_LEN + 1);
+    if (len > MAX_MSG_LEN) {
+        char buf[MAX_MSG_LEN + 1];
+        memcpy(buf, s, MAX_MSG_LEN);
+        buf[MAX_MSG_LEN] = '\0';
+        switch (level) {
+            case 0:  ALOG(LOG_ERROR, LOG_TAG_LIBSE, "%s [truncated]", buf); break;
+            case 1:  ALOG(LOG_WARN, LOG_TAG_LIBSE, "%s [truncated]", buf); break;
+            case 2:
+            case 3:  ALOG(LOG_INFO, LOG_TAG_LIBSE, "%s [truncated]", buf); break;
+            default: ALOG(LOG_DEBUG, LOG_TAG_LIBSE, "%s [truncated]", buf); break;
+        }
+        return;
+    }
+
+    switch (level) {
+            case 0:  ALOG(LOG_ERROR, LOG_TAG_LIBSE, "%s", s); break;
+            case 1:  ALOG(LOG_WARN, LOG_TAG_LIBSE, "%s", s); break;
+            case 2:
+            case 3:  ALOG(LOG_INFO, LOG_TAG_LIBSE, "%s", s); break;
+            default: ALOG(LOG_DEBUG, LOG_TAG_LIBSE, "%s", s); break;
+    }
+}
+
 int SecureElement::initializeSE() {
     ALOGD("SecureElement:%s -- begin", __func__);
 
@@ -567,7 +635,13 @@ int SecureElement::initializeSE() {
         ALOGD("SecureElement:%s -- end", __func__);
         return EXIT_FAILURE;
     }
+
+    thalesEse_set_log_fn(ctx, libseThalesLogCallback);
     thalesEse_set_log_level(ctx, 3);
+
+    char libVersion[16];
+    thalesEse_get_version( libVersion, sizeof(libVersion));
+    ALOGD("SecureElement:%s Using SE-GTO version: %s", __func__, libVersion);
 
     openConfigFile(1);
 
@@ -611,52 +685,62 @@ ScopedAStatus SecureElement::init(const std::shared_ptr<ISecureElementCallback>&
     pid_t callerPid = AIBinder_getCallingPid();
     uid_t callerUid = AIBinder_getCallingUid();
     ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
-//    registerCaller( clientCallback, callerPid, callerUid);
 
-    // Check if caller is already registered
-    auto counter = std::count_if(callers_.begin(), callers_.end(), [callerPid] (const CallerInfo& callerInfo) {
-        return ( callerInfo.deathCookie_ != nullptr ? callerInfo.deathCookie_->pid_ == callerPid : 0 );} );
+    // Check if this exact binder is already registered (idempotent re-init)
+    bool newBinder = true;
+    auto incomingBinder = clientCallback->asBinder().get();
+    for (const auto& existing : callers_) {
+        if (existing.binder_.get() == incomingBinder) {
+            ALOGD("SecureElement:%s same binder already registered for PID=%d", __func__, callerPid);
+            newBinder = false;
+            break;
+        }
+    }
 
-    if (counter > 0)
-        ALOGD("SecureElement:%s PID=%d have already %d registration(s)", __func__, static_cast<int> (callerPid), static_cast<int> (counter));
-
-    ++lastIdValue_;
-
-    ALOGD("SecureElement:%s registering application caller with id #%u ...", __func__, lastIdValue_);
-
-    uint32_t callerId = lastIdValue_;
-    CallerInfo callerInfo;
-    callerInfo.binder_ = clientCallback->asBinder();
-    callerInfo.clientCallback_ = clientCallback;
-    callerInfo.deathCookie_ = std::make_unique<DeathCookie>(DeathCookie{callerId, this, callerPid, callerUid});
-    if( callerInfo.deathCookie_ != nullptr)
+    if( newBinder)
     {
-        ALOGD("SecureElement:%s death cookie created", __func__);
+        ALOGD("SecureElement:%s  Not existing binder => registering it ...", __func__ );
 
-        binder_status_t binder_status = AIBinder_linkToDeath( callerInfo.binder_.get(), callerDeathRecipient_.get(), callerInfo.deathCookie_.get());
+        // Check if caller is already registered
+        auto counter = std::count_if(callers_.begin(), callers_.end(), [callerPid] (const CallerInfo& callerInfo) {
+            return ( callerInfo.deathCookie_ != nullptr ? callerInfo.deathCookie_->pid_ == callerPid : 0 );} );
+
+        if (counter > 0)
+            ALOGD("SecureElement:%s PID=%d have already %d registration(s)", __func__, static_cast<int> (callerPid), static_cast<int> (counter));
+
+        ++lastIdValue_;
+
+        ALOGD("SecureElement:%s registering application caller with id #%u ...", __func__, lastIdValue_);
+
+        uint32_t callerId = lastIdValue_;
+        CallerInfo callerInfo;
+        callerInfo.binder_         = clientCallback->asBinder();
+        callerInfo.clientCallback_ = clientCallback;
+        // shared_ptr ref #1; ref #2 is the heap linkCookie_ below.
+        callerInfo.deathCookie_ = std::make_shared<DeathCookie>(DeathCookie{
+            callerId,
+            std::weak_ptr<SecureElement>(this->ref<SecureElement>()),
+            callerPid,
+            callerUid
+        });
+        callerInfo.linkCookie_  = new std::shared_ptr<DeathCookie>(callerInfo.deathCookie_);
+
+        binder_status_t binder_status = AIBinder_linkToDeath(
+            callerInfo.binder_.get(), callerDeathRecipient_.get(), callerInfo.linkCookie_);
         if (binder_status == STATUS_OK)
         {
             LOG(DEBUG) << "SecureElement:" << __func__ << " AIBinder_linkToDeath() done successfully";
-
-            // Add new called information in list
             ALOGD("SecureElement:%s registering PID %d (callerId #%u)...", __func__, callerPid, callerId);
             callers_.push_back(std::move(callerInfo));
         }
         else
         {
             LOG(WARNING) << "SecureElement:" << __func__ << " AIBinder_linkToDeath() failed => no monitoring!";
-            callerInfo.deathCookie_.reset(); // Free unique_ptr
+            // linkToDeath failed: onCookieUnlinked() will never fire, free the heap ptr here.
+            delete callerInfo.linkCookie_;
+            callerInfo.linkCookie_ = nullptr;
+            callerInfo.deathCookie_.reset();
         }
-    }
-    else
-        ALOGW("SecureElement:%s Unable to create death cookie!", __func__);
-
-    // Check if OMAPI caller (to save callback)
-    if (callerUid == AID_SECURE_ELEMENT)
-    {
-        LOG(INFO) << "SecureElement:" << __func__ << " Called by Secure Element (OMAPI) -> saving callback ";
-        clientCallback_ = clientCallback;
-        lastSecureElementStatusSend_.reset();
     }
 
     if(!checkSeUp)
@@ -664,21 +748,17 @@ ScopedAStatus SecureElement::init(const std::shared_ptr<ISecureElementCallback>&
         // Not yet initialized
         if (initializeSE() != EXIT_SUCCESS) {
             ALOGE("SecureElement:%s initializeSE Failed", __func__);
-            notify(false, "SE Initialized failed");
+            notifyAll(false, "SE Initialized failed");
         } else {
             ALOGD("SecureElement:%s initializeSE Success", __func__);
-            notify(true, "SE Initialized");
+            notifyAll(true, "SE Initialized");
         }
     }
     else
     {
-        // Already initialized, check if client just registered
-        ALOGD("SecureElement:%s already initialized", __func__);
-        if( clientCallback_ == clientCallback )
-        {
-            // Client just registered => send notification
-            notify(true, "SE (already) Initialized");
-        }
+        // SE already up — notify only the newly registered caller, not all callers.
+        ALOGD("SecureElement:%s already initialized, notifying new caller (PID=%d) only ...", __func__, callerPid);
+        notify(clientCallback, true, "SE (already) Initialized");
     }
 
     ALOGD("SecureElement:%s -- end", __func__);
@@ -700,23 +780,32 @@ void SecureElement::registerCaller(const std::shared_ptr<ISecureElementCallback>
 
     uint32_t callerId = lastIdValue_;
     CallerInfo callerInfo;
-    callerInfo.binder_ = clientCallback->asBinder();
+    callerInfo.binder_         = clientCallback->asBinder();
     callerInfo.clientCallback_ = clientCallback;
-    callerInfo.deathCookie_ = std::make_unique<DeathCookie>(DeathCookie{callerId, this, callerPid, callerUid});
+    // shared_ptr ref #1; ref #2 is the heap linkCookie_ below.
+    callerInfo.deathCookie_ = std::make_shared<DeathCookie>(DeathCookie{
+        callerId,
+        std::weak_ptr<SecureElement>(this->ref<SecureElement>()),
+        callerPid,
+        callerUid
+    });
+    callerInfo.linkCookie_  = new std::shared_ptr<DeathCookie>(callerInfo.deathCookie_);
 
-    binder_status_t binder_status = AIBinder_linkToDeath( callerInfo.binder_.get(), callerDeathRecipient_.get(), callerInfo.deathCookie_.get());
+    binder_status_t binder_status = AIBinder_linkToDeath(
+        callerInfo.binder_.get(), callerDeathRecipient_.get(), callerInfo.linkCookie_);
     if (binder_status == STATUS_OK)
     {
         LOG(DEBUG) << "SecureElement:" << __func__ << " AIBinder_linkToDeath() done successfully";
-
-        // Add new called information in list
         ALOGD("SecureElement:%s registering PID %d (callerId #%u)...", __func__, callerPid, callerId);
         callers_.push_back(std::move(callerInfo));
     }
     else
     {
         LOG(WARNING) << "SecureElement:" << __func__ << " AIBinder_linkToDeath() failed => no monitoring!";
-        callerInfo.deathCookie_.reset(); // Free unique_ptr
+        // linkToDeath failed: onCookieUnlinked() will never fire, free the heap ptr here.
+        delete callerInfo.linkCookie_;
+        callerInfo.linkCookie_ = nullptr;
+        callerInfo.deathCookie_.reset();
     }
 
     ALOGD("SecureElement:%s -- end", __func__);
@@ -725,9 +814,20 @@ void SecureElement::registerCaller(const std::shared_ptr<ISecureElementCallback>
 ScopedAStatus SecureElement::getAtr(std::vector<uint8_t>* aidl_return) {
     const SecureElementApiLockGuard lockApi(mutexApi_);
 
+    // Check that initialization has been done successfully
+    if (!checkSeUp) {
+        ALOGW("SecureElement:%s SE not initialized or deinitialized", __func__);
+    }
+
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
+
     std::vector<uint8_t> response;
-    response.resize(atr_size);
-    memcpy(&response[0], atr, atr_size);
+    if( atr_size > 0 ) {
+        response.resize(atr_size);
+        memcpy(&response[0], atr, atr_size);
+    }
     *aidl_return = response;
 
     return ScopedAStatus::ok();
@@ -735,6 +835,10 @@ ScopedAStatus SecureElement::getAtr(std::vector<uint8_t>* aidl_return) {
 
 ScopedAStatus SecureElement::isCardPresent(bool* aidl_return) {
     const SecureElementApiLockGuard lockApi(mutexApi_);
+
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
 
     *aidl_return = true;
 
@@ -746,7 +850,11 @@ ScopedAStatus SecureElement::transmit(const std::vector<uint8_t>& data, std::vec
     ALOGD("SecureElement:%s -- begin", __func__);
     const SecureElementApiLockGuard lockApi(mutexApi_);
 
-    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked())
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
+
+    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked(callerUid))
     {
         ALOGW("SecureElement:%s SE HAL access locked --> Returning IOERROR", __func__);
         ALOGD("SecureElement:%s -- end", __func__);
@@ -794,7 +902,11 @@ ScopedAStatus SecureElement::openLogicalChannel(const std::vector<uint8_t>& aid,
 
     int mSecureElementStatus = IOERROR;
 
-    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked())
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
+
+    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked(callerUid))
     {
         ALOGW("SecureElement:%s SE HAL access locked --> Returning IOERROR", __func__);
         ALOGD("SecureElement:%s -- end", __func__);
@@ -804,7 +916,7 @@ ScopedAStatus SecureElement::openLogicalChannel(const std::vector<uint8_t>& aid,
     if (!checkSeUp) {
         if (initializeSE() != EXIT_SUCCESS) {
             ALOGE("SecureElement:%s: Failed to re-initialise the eSE HAL", __func__);
-            notify(false, "SE Initialized failed");
+            notifyAll(false, "SE Initialized failed");
             return ScopedAStatus::fromServiceSpecificError(IOERROR);
         }
     }
@@ -883,12 +995,17 @@ ScopedAStatus SecureElement::openBasicChannel(const std::vector<uint8_t>& aid, i
     ALOGD("SecureElement:%s -- begin", __func__);
     const SecureElementApiLockGuard lockApi(mutexApi_);
 
-    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked())
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
+
+    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked(callerUid))
     {
         ALOGW("SecureElement:%s SE HAL access locked --> Returning IOERROR", __func__);
         ALOGD("SecureElement:%s -- end", __func__);
         return ScopedAStatus::fromServiceSpecificErrorWithMessage(IOERROR, "eSE HAL access locked for SE Update");
     }
+   
 
     if (!channelOpened_.empty() && channelOpened_.find(BASIC_CHANNEL) != channelOpened_.end() ) {
         ALOGE("SecureElement:%s: Basic Channel already open", __func__);
@@ -899,7 +1016,7 @@ ScopedAStatus SecureElement::openBasicChannel(const std::vector<uint8_t>& aid, i
     if (!checkSeUp) {
         if (initializeSE() != EXIT_SUCCESS) {
             ALOGE("SecureElement:%s: Failed to re-initialise the eSE HAL", __func__);
-            notify(false, "SE Initialized failed");
+            notifyAll(false, "SE Initialized failed");
             ALOGD("SecureElement:%s -- end", __func__);
             return ScopedAStatus::fromServiceSpecificError(IOERROR);
         }
@@ -944,12 +1061,17 @@ ScopedAStatus SecureElement::closeChannel(int8_t channelNumber) {
     ALOGD("SecureElement:%s -- begin", __func__);
     const SecureElementApiLockGuard lockApi(mutexApi_);
 
-    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked())
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
+
+    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked(callerUid))
     {
         ALOGW("SecureElement:%s SE HAL access locked --> Returning IOERROR", __func__);
         ALOGD("SecureElement:%s -- end", __func__);
         return ScopedAStatus::fromServiceSpecificErrorWithMessage(IOERROR, "eSE HAL access locked for SE Update");
     }
+
 
     if (!checkSeUp) {
         ALOGE("SecureElement:%s cannot closeChannel, HAL is deinitialized", __func__);
@@ -1035,42 +1157,105 @@ int SecureElement::internalCloseChannel(int8_t channelNumber, bool searchAndRemo
 }
 
 void
-SecureElement::notify(bool state, const char *message)
+SecureElement::notify(const std::shared_ptr<ISecureElementCallback>& callback, bool state, const char *message)
+{
+    ALOGD("SecureElement:%s -- begin", __func__);
+    ALOGD("SecureElement:%s state:'%s', message:'%s'", __func__, (state ? "True":"False"), message);
+
+    if (callback == nullptr) {
+        ALOGW("SecureElement:%s callback is null, no notification sent", __func__);
+        return;
+    }
+
+    std::thread([callback, state, message]() {
+        ALOGD("SecureElement: Notification thread started");
+        const NotificationThreadLockGuard lockNotification(mutexNotifyThread_);
+        ALOGD("SecureElement: Calling onStateChange(%s,'%s') ...", (state ? "True":"False"), message);
+        callback->onStateChange(state, message);
+        ALOGD("SecureElement: onStateChange() terminated");
+        ALOGD("SecureElement: Notification thread terminated");
+    }).detach();
+
+    ALOGD("SecureElement:%s -- end", __func__);
+}
+
+void
+SecureElement::notifyAll(bool state, const char *message)
 {
     ALOGD("SecureElement:%s -- begin", __func__);
 
     ALOGD("SecureElement:%s state:'%s', message:'%s'", __func__, (state ? "True":"False"), message);
 
-    if( clientCallback_ != nullptr)
-    {
-        if( !lastSecureElementStatusSend_.has_value() || lastSecureElementStatusSend_.value() != state)
-        {
-            // state has been changed => send it
-            ALOGD("SecureElement:%s manage asynchronous client callback ...", __func__);
-            auto callback = clientCallback_;
+//    if (lastSecureElementStatusSend_.has_value() && lastSecureElementStatusSend_.value() == state) {
+//        ALOGD("SecureElement:%s state unchanged -> skip", __func__);
+//        return;
+//    }
 
-            std::thread([callback, state, message]()
-            {
-                ALOGD("SecureElement: Notification thread started");
+    // Snapshot of the most recent valid callback per PID.
+    // Built under mutexApi_ so it can be safely passed to the notification thread.
+    std::vector<std::shared_ptr<ISecureElementCallback>> callbacks;
+    // Tracks PIDs already added to callbacks to avoid duplicate notifications.
+    std::set<pid_t> seenPids;
 
-                // Prevent notification from multiple thread in //
-                const NotificationThreadLockGuard lockNotification(mutexNotifyThread_);
+    for (auto it = callers_.rbegin(); it != callers_.rend(); ++it) {
+        if (it->deathCookie_ == nullptr)
+            continue;
 
-                ALOGD("SecureElement:Notification thread -> Calling onStateChange(%s,'%s') ...", (state ? "True":"False"), message);
-                callback->onStateChange(state, message);
-                ALOGD("SecureElement:Notification thread -> onStateChange() terminated");
+        pid_t pid = it->deathCookie_->pid_;
 
-                ALOGD("SecureElement: Notification thread terminated");
+        // A process may call init() multiple times (e.g. reconnection).
+        // Iterating in reverse ensures the first entry seen for a given PID
+        // is the most recently registered one. Older entries are skipped.
+        if (seenPids.count(pid) > 0)
+            continue;
+        seenPids.insert(pid);
+
+        // AIBinder_isAlive() is racy by nature: if it returns false, cleanup is triggered;
+        // if true but the process dies right after, onStateChange() returns a transport error
+        // (silently ignored) and onCallerDied() will fire to complete the cleanup.
+        AIBinder* binder = it->binder_.get();
+        if (binder == nullptr || !AIBinder_isAlive(binder)) {
+            ALOGW("SecureElement:%s binder PID=%d dead, triggering cleanup", __func__, pid);
+
+            const uint32_t callerId = it->deathCookie_->callerId_;
+            const uid_t    uid      = it->deathCookie_->uid_;
+            // Capture weak_ptr instead of raw this — prevents UAF if SecureElement is destroyed
+            // before the cleanup thread acquires mutexApi_.
+            const std::weak_ptr<SecureElement> weakSelf = this->ref<SecureElement>();
+
+            std::thread([weakSelf, callerId, pid, uid]() {
+                const SecureElementApiLockGuard lockApi(mutexApi_);
+                auto self = weakSelf.lock();
+                if (self != nullptr)
+                    self->cleanupCaller(callerId, pid, uid);
             }).detach();
 
-            // Save it
-            lastSecureElementStatusSend_ = state;
+            continue;
         }
-        else
-            ALOGD("SecureElement:%s SecureElement state not updated since last notify() -> do not send it.", __func__);
+
+        if (it->clientCallback_ != nullptr)
+            callbacks.push_back(it->clientCallback_);
     }
-    else
-        ALOGD("SecureElement:%s No callback registered, no notification sent", __func__);
+
+    if (callbacks.empty()) {
+        ALOGD("SecureElement:%s No valid callback registered, no notification sent", __func__);
+        return;
+    }
+
+    ALOGD("SecureElement:%s Sending notification to %zu process(es)", __func__, callbacks.size());
+
+    std::thread([callbacks, state, message]() {
+        ALOGD("SecureElement: Notification thread started");
+        const NotificationThreadLockGuard lockNotification(mutexNotifyThread_);
+        for (const auto& cb : callbacks) {
+            ALOGD("SecureElement: Calling onStateChange(%s,'%s') ...", (state ? "True":"False"), message);
+            cb->onStateChange(state, message);
+            ALOGD("SecureElement: onStateChange() terminated");
+        }
+        ALOGD("SecureElement: Notification thread terminated");
+    }).detach();
+
+    lastSecureElementStatusSend_ = state;
 
     ALOGD("SecureElement:%s -- end", __func__);
 }
@@ -1275,7 +1460,7 @@ int SecureElement::deinitializeSE() {
     if(checkSeUp){
         if (thalesEse_close(ctx) < 0) {
             mSecureElementStatus = FAILED;
-            notify(false, "SE Initialized failed");
+            notifyAll(false, "SE Initialized failed");
         } else {
             ctx = nullptr;
             mSecureElementStatus = SUCCESS;
@@ -1296,22 +1481,27 @@ ScopedAStatus SecureElement::reset() {
     ALOGD("SecureElement:%s -- begin", __func__);
     const SecureElementApiLockGuard lockApi(mutexApi_);
 
-    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked())
+    pid_t callerPid = AIBinder_getCallingPid();
+    uid_t callerUid = AIBinder_getCallingUid();
+    ALOGD("SecureElement:%s Caller: PID=%d, UID=%d", __func__, callerPid, callerUid);
+
+    if( lockActivated_.has_value() && lockActivated_.value() && isHalLocked(callerUid))
     {
         ALOGW("SecureElement:%s SE HAL access locked --> Returning IOERROR", __func__);
         ALOGD("SecureElement:%s -- end", __func__);
         return ScopedAStatus::fromServiceSpecificErrorWithMessage(IOERROR, "eSE HAL access locked for SE Update");
     }
 
+
     int status = FAILED;
 
     if (deinitializeSE() != SUCCESS) {
         ALOGE("SecureElement:%s deinitializeSE Failed", __func__);
     }
-    notify(false, "reset the SE");
+    notifyAll(false, "reset the SE");
 
     if (initializeSE() == EXIT_SUCCESS) {
-        notify(true, "SE Initialized");
+        notifyAll(true, "SE Initialized");
         status = SUCCESS;
     }
 

@@ -33,8 +33,7 @@ extern "C" {
 
 #define MUTEX_LOCK_TIMEOUT 5 //timeout for mutex locking
 
-#undef LOG_TAG
-#define LOG_TAG "THALES_GP_LIBSE"
+#define LOG_TAG_LIBSE "THALES_LIBSE_GP"
 
 #define FREQUENCY 5000000 //5MHz by default
 #define FREQUENCY_MAX 20000000 //20MHz
