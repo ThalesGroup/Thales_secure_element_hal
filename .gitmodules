@@ -1,0 +1,4 @@
+[submodule "secure_element/libse-thales"]
+	path = secure_element/libse-thales
+	url = https://github.com/ThalesGroup/libse-thales.git
+	branch = main
